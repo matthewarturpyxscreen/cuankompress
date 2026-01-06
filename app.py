@@ -1,867 +1,691 @@
-import streamlit as st
-import pandas as pd
-import re
-import requests
-import time
-from datetime import datetime
 
-# ======================================================
-# CONFIG
-# ======================================================
+
+import io, os, zipfile, time, threading
+from functools import partial, lru_cache
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import List, Tuple, Dict
+from collections import defaultdict
+import gc
+import hashlib
+
+import streamlit as st
+from PIL import Image, ImageOps, ImageFilter
+import fitz  # PyMuPDF
+
+# ===== HEIC/HEIF =====
+HEIF_OK = False
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    HEIF_OK = True
+except Exception:
+    HEIF_OK = False
+
+# ==========================
+# SESSION & RESOURCE CONFIG
+# ==========================
+def get_session_id():
+    if 'session_id' not in st.session_state:
+        st.session_state.session_id = hashlib.md5(str(time.time()).encode()).hexdigest()[:8]
+    return st.session_state.session_id
+
+# 🚀 OPTIMIZED FOR 8 CORES / 23GB RAM
+TOTAL_CORES = 8
+THREADS_PER_SESSION = 6  # 75% utilization
+BATCH_SIZE = 20  # Optimal batch size
+MAX_FILE_SIZE_MB = 5120  # 5GB max
+
+# ==========================
+# PAGE CONFIG
+# ==========================
 st.set_page_config(
-    page_title="Dashboard Monitoring Pekerjaan",
+    page_title="Smart Image Compressor",
+    page_icon="⚡",
     layout="wide",
-    initial_sidebar_state="expanded",
-    menu_items={'About': "Dashboard Monitoring v5.4 - Fixed Column Detection"}
+    initial_sidebar_state="expanded"
 )
 
-# ======================================================
-# CSS - MODERN UI
-# ======================================================
+# Custom CSS untuk tampilan modern
 st.markdown("""
 <style>
-    /* Import Google Fonts */
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-    
-    /* Global Styles */
-    * {
-        font-family: 'Inter', sans-serif;
-    }
-    
-    /* Main Container */
-    .main {
-        background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);
-    }
-    
-    /* Dashboard Header */
-    .dashboard-header {
+    .main-header {
         background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        padding: 2.5rem;
-        border-radius: 16px;
-        color: white;
-        text-align: center;
+        padding: 2rem;
+        border-radius: 10px;
         margin-bottom: 2rem;
-        box-shadow: 0 10px 30px rgba(102, 126, 234, 0.3);
+        box-shadow: 0 4px 6px rgba(0,0,0,0.1);
     }
-    
-    .dashboard-header h1 {
+    .main-header h1 {
+        color: white;
+        margin: 0;
         font-size: 2.5rem;
         font-weight: 700;
-        margin-bottom: 0.5rem;
-        text-shadow: 2px 2px 4px rgba(0,0,0,0.2);
     }
-    
-    .dashboard-header p {
+    .main-header p {
+        color: rgba(255,255,255,0.9);
+        margin: 0.5rem 0 0 0;
         font-size: 1.1rem;
-        opacity: 0.95;
-        font-weight: 500;
     }
-    
-    /* Section Headers */
-    .section-header {
+    .stats-card {
         background: white;
         padding: 1.5rem;
-        border-radius: 12px;
-        margin: 1.5rem 0;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.08);
-        border-left: 5px solid #667eea;
+        border-radius: 8px;
+        border-left: 4px solid #667eea;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+        margin: 1rem 0;
     }
-    
-    .section-header h3 {
-        color: #2d3748;
-        font-weight: 700;
-        margin: 0;
-        font-size: 1.5rem;
-    }
-    
-    /* Metrics Cards */
-    .stMetric {
-        background: white;
-        padding: 1.5rem;
-        border-radius: 12px;
-        box-shadow: 0 2px 12px rgba(0,0,0,0.08);
-        transition: transform 0.2s, box-shadow 0.2s;
-    }
-    
-    .stMetric:hover {
-        transform: translateY(-4px);
-        box-shadow: 0 4px 20px rgba(0,0,0,0.12);
-    }
-    
-    .stMetric label {
-        font-size: 0.85rem !important;
-        font-weight: 600 !important;
-        color: #4a5568 !important;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
-    
-    .stMetric [data-testid="stMetricValue"] {
-        font-size: 2rem !important;
-        font-weight: 700 !important;
-        color: #2d3748 !important;
-    }
-    
-    .stMetric [data-testid="stMetricDelta"] {
-        font-size: 1rem !important;
-        font-weight: 600 !important;
-    }
-    
-    /* Buttons */
-    .stButton button {
-        border-radius: 10px;
-        font-weight: 600;
-        padding: 0.6rem 1.2rem;
-        transition: all 0.3s;
-        border: none;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.1);
-    }
-    
-    .stButton button:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-    }
-    
-    .stButton button[kind="primary"] {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-    }
-    
-    /* Input Fields */
-    .stTextInput input {
-        border-radius: 10px;
-        border: 2px solid #e2e8f0;
-        padding: 0.8rem;
-        transition: border-color 0.3s;
-    }
-    
-    .stTextInput input:focus {
-        border-color: #667eea;
-        box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
-    }
-    
-    .stSelectbox select {
-        border-radius: 10px;
-        border: 2px solid #e2e8f0;
-        padding: 0.8rem;
-    }
-    
-    /* Expander */
-    .streamlit-expanderHeader {
-        background: white;
-        border-radius: 10px;
-        padding: 1rem;
-        font-weight: 600;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.05);
-    }
-    
-    /* Dataframe */
-    .stDataFrame {
-        border-radius: 12px;
-        overflow: hidden;
-        box-shadow: 0 4px 16px rgba(0,0,0,0.08);
-    }
-    
-    /* Sidebar */
-    [data-testid="stSidebar"] {
-        background: linear-gradient(180deg, #f8f9fa 0%, #e9ecef 100%);
-        padding: 2rem 1rem;
-    }
-    
-    [data-testid="stSidebar"] .element-container {
-        padding: 0.5rem 0;
-    }
-    
-    /* Progress Bar */
-    .stProgress > div > div > div {
-        background: linear-gradient(90deg, #667eea 0%, #764ba2 100%) !important;
-        border-radius: 10px !important;
-        height: 24px !important;
-    }
-    
-    .stProgress > div > div {
-        background-color: #e2e8f0 !important;
-        border-radius: 10px !important;
-        height: 24px !important;
-    }
-    
-    /* Info/Success/Warning Boxes */
-    .stAlert {
-        border-radius: 12px;
-        border-left-width: 5px;
-        padding: 1rem 1.5rem;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.08);
-    }
-    
-    /* Download Buttons Container */
-    .download-section {
-        background: white;
-        padding: 2rem;
-        border-radius: 12px;
-        box-shadow: 0 2px 12px rgba(0,0,0,0.08);
-        margin-top: 2rem;
-    }
-    
-    /* Footer */
-    .dashboard-footer {
-        text-align: center;
-        padding: 2rem;
-        margin-top: 3rem;
-        color: #718096;
-        font-weight: 500;
-        background: white;
-        border-radius: 12px;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.05);
-    }
-    
-    /* Filter Section */
-    .filter-container {
-        background: white;
-        padding: 2rem;
-        border-radius: 12px;
-        box-shadow: 0 2px 12px rgba(0,0,0,0.08);
-        margin: 1.5rem 0;
-    }
-    
-    /* Stats Badge */
-    .stats-badge {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    .success-box {
+        background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
         color: white;
-        padding: 1rem 2rem;
-        border-radius: 10px;
-        text-align: center;
-        font-weight: 700;
-        font-size: 1.2rem;
-        box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+        padding: 1.5rem;
+        border-radius: 8px;
         margin: 1rem 0;
     }
-    
-    /* URL Input Box */
-    .url-input-section {
-        background: #f0f9ff;
-        padding: 1.5rem;
-        border-radius: 12px;
-        border-left: 5px solid #3b82f6;
-        margin: 1rem 0;
-        box-shadow: 0 2px 8px rgba(59, 130, 246, 0.1);
-    }
-    
-    /* Column Detection Box */
-    .detection-box {
-        background: white;
-        padding: 1.5rem;
-        border-radius: 12px;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.06);
-        margin: 1rem 0;
-    }
-    
-    .detection-success {
-        color: #10b981;
-        font-weight: 600;
-    }
-    
-    .detection-error {
-        color: #ef4444;
-        font-weight: 600;
-    }
-    
-    /* Deduplication Stats */
-    .dedup-stats {
-        background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
-        padding: 1.5rem;
-        border-radius: 12px;
-        color: white;
-        margin: 1.5rem 0;
-        box-shadow: 0 4px 12px rgba(240, 147, 251, 0.3);
+    .stProgress > div > div > div > div {
+        background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
     }
 </style>
 """, unsafe_allow_html=True)
 
-# ======================================================
-# UTILITIES
-# ======================================================
-def extract_sheet_id_and_gid(url):
-    """Extract Sheet ID dan GID dari URL"""
-    sheet_match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
-    if not sheet_match:
-        return None, None
-    
-    sheet_id = sheet_match.group(1)
-    gid_match = re.search(r"[#&]gid=(\d+)", url)
-    gid = gid_match.group(1) if gid_match else "0"
-    
-    return sheet_id, gid
-
-def load_sheet_by_gid(sheet_id, gid, sheet_label="Sheet"):
-    """Load sheet berdasarkan GID"""
-    try:
-        url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
-        df = pd.read_csv(url)
-        
-        if df.empty:
-            raise Exception("Sheet kosong")
-        
-        df["__source"] = sheet_label
-        df["__gid"] = gid
-        
-        return df, None
-    except Exception as e:
-        return None, str(e)
-
-def normalize_status(val):
-    """Normalisasi status sesuai Apps Script - UPDATED dengan Revisi"""
-    if pd.isna(val) or val == "":
-        return "Belum Dikerjakan"
-    
-    val = str(val).upper().strip()
-    val = re.sub(r'[\u00A0\u200B\u200C\u200D\t\n\r]', ' ', val)
-    val = re.sub(r'\s+', ' ', val)
-    
-    if "SELESAI" in val or "COMPLETE" in val:
-        return "Selesai"
-    elif "REVISI" in val or "DIREVISI" in val or "DI REVISI" in val:
-        return "Revisi"
-    elif "KURANG BAPP" in val or "BAPP" in val:
-        return "Kurang BAPP"
-    elif "BERMASALAH" in val or "MASALAH" in val or "ERROR" in val:
-        return "Data Bermasalah"
-    elif "PROSES" in val or "PENGERJAAN" in val or "INSTALASI" in val:
-        return "Sedang Diproses"
-    elif "BELUM" in val:
-        return "Belum Dikerjakan"
-    else:
-        return "Sedang Diproses"
-
-def get_status_priority(status):
-    """Priority untuk deduplication - semakin kecil semakin prioritas"""
-    priority_map = {
-        "Selesai": 1,
-        "Sedang Diproses": 2,
-        "Revisi": 3,
-        "Kurang BAPP": 4,
-        "Data Bermasalah": 5,
-        "Belum Dikerjakan": 6
-    }
-    return priority_map.get(status, 99)
-
-def deduplicate_data(df):
-    """Deduplikasi berdasarkan Trans. ID"""
-    if "Trans. ID" not in df.columns:
-        st.warning("⚠️ Kolom 'Trans. ID' tidak ditemukan, skip deduplikasi")
-        return df, {}
-    
-    df["Status_Category"] = df["Status_Text"].apply(normalize_status)
-    df["__priority"] = df["Status_Category"].apply(get_status_priority)
-    
-    before_count = len(df)
-    duplicate_count = df.duplicated(subset=["Trans. ID"], keep=False).sum()
-    
-    df_sorted = df.sort_values(by=["Trans. ID", "__priority"])
-    df_dedup = df_sorted.drop_duplicates(subset=["Trans. ID"], keep="first")
-    df_dedup = df_dedup.drop(columns=["__priority"])
-    
-    after_count = len(df_dedup)
-    removed_count = before_count - after_count
-    
-    dedup_info = {
-        "before": before_count,
-        "after": after_count,
-        "removed": removed_count,
-        "duplicates_found": duplicate_count
-    }
-    
-    return df_dedup, dedup_info
-
-def get_status_color(status):
-    """Warna untuk setiap status"""
-    colors = {
-        "Belum Dikerjakan": "#94a3b8",
-        "Sedang Diproses": "#f59e0b",
-        "Revisi": "#ff00ff",
-        "Kurang BAPP": "#00ffff",
-        "Selesai": "#10b981",
-        "Data Bermasalah": "#ef4444"
-    }
-    return colors.get(status, "#94a3b8")
-
-def get_status_emoji(status):
-    """Emoji untuk setiap status"""
-    emojis = {
-        "Belum Dikerjakan": "⏳",
-        "Sedang Diproses": "⚙️",
-        "Revisi": "🔄",
-        "Kurang BAPP": "📄",
-        "Selesai": "✅",
-        "Data Bermasalah": "⚠️"
-    }
-    return emojis.get(status, "❓")
-
-def find_column(df, possible_names):
-    """Cari kolom dengan case-insensitive dan strip whitespace"""
-    df_cols_cleaned = {}
-    for col in df.columns:
-        cleaned = str(col).lower().strip()
-        cleaned = re.sub(r'\s+', ' ', cleaned)
-        df_cols_cleaned[cleaned] = col
-    
-    for name in possible_names:
-        cleaned_name = str(name).lower().strip()
-        cleaned_name = re.sub(r'\s+', ' ', cleaned_name)
-        if cleaned_name in df_cols_cleaned:
-            return df_cols_cleaned[cleaned_name]
-    
-    return None
-
-def load_multiple_sheets(url_list):
-    """Load multiple sheets dari list URL"""
-    all_dfs = []
-    load_results = []
-    
-    for idx, url in enumerate(url_list):
-        if not url.strip():
-            continue
-        
-        sheet_id, gid = extract_sheet_id_and_gid(url.strip())
-        
-        if not sheet_id:
-            load_results.append({
-                "url": url[:50] + "...",
-                "status": "❌ URL tidak valid",
-                "rows": 0
-            })
-            continue
-        
-        sheet_label = f"Sheet-{idx+1} (GID:{gid})"
-        df, error = load_sheet_by_gid(sheet_id, gid, sheet_label)
-        
-        if error:
-            load_results.append({
-                "url": url[:50] + "...",
-                "status": f"❌ Error: {error}",
-                "rows": 0
-            })
-        else:
-            all_dfs.append(df)
-            load_results.append({
-                "url": url[:50] + "...",
-                "status": "✅ Berhasil",
-                "rows": len(df)
-            })
-    
-    if not all_dfs:
-        return None, load_results, None
-    
-    combined_df = pd.concat(all_dfs, ignore_index=True)
-    return combined_df, load_results, None
-
-# ======================================================
-# INITIALIZE SESSION STATE
-# ======================================================
-if "url_inputs" not in st.session_state:
-    st.session_state.url_inputs = ["https://docs.google.com/spreadsheets/d/1eX5CeXR4xzYPPHikbfdm2JUBpL5HQ3LC9cAA0X4m-QQ/edit#gid=0"]
-
-# ======================================================
-# HEADER
-# ======================================================
+# Header
 st.markdown("""
-<div class='dashboard-header'>
-    <h1>📊 Dashboard Monitoring Pekerjaan</h1>
-    <p>Multi-Sheet GID Support • Smart Deduplication • Manual Refresh • v5.4 Fixed</p>
+<div class="main-header">
+    <h1>⚡ Smart Image Compressor</h1>
+    <p>Auto-compress images to perfect size • q/w/e → 198KB • Others → 138KB</p>
 </div>
 """, unsafe_allow_html=True)
 
-# ======================================================
-# SIDEBAR
-# ======================================================
+session_id = get_session_id()
+
+# ==========================
+# SIDEBAR SETTINGS
+# ==========================
 with st.sidebar:
-    st.markdown("### ⚙️ Input Data Source")
-    st.markdown("---")
+    st.markdown("### ⚙️ Pengaturan Kompresi")
     
-    st.markdown("#### 🔗 Input URL Sheet (GID)")
-    
-    urls_to_remove = []
-    for idx, url in enumerate(st.session_state.url_inputs):
-        col1, col2 = st.columns([4, 1])
-        with col1:
-            new_url = st.text_input(
-                f"URL #{idx+1}",
-                value=url,
-                key=f"url_{idx}",
-                label_visibility="collapsed"
-            )
-            st.session_state.url_inputs[idx] = new_url
-        with col2:
-            if len(st.session_state.url_inputs) > 1:
-                if st.button("🗑️", key=f"del_{idx}", help="Hapus URL ini"):
-                    urls_to_remove.append(idx)
-    
-    if urls_to_remove:
-        for idx in sorted(urls_to_remove, reverse=True):
-            st.session_state.url_inputs.pop(idx)
-        st.rerun()
+    with st.expander("🔧 Advanced Settings", expanded=False):
+        SPEED_PRESET = st.selectbox("Mode Kecepatan", ["fast", "balanced"], index=0)
+        MIN_SIDE_PX = st.number_input("Min Side (px)", 64, 2048, 256, 32)
+        SCALE_MIN = st.slider("Min Scale", 0.10, 0.75, 0.35, 0.05)
+        SHARPEN_ON_RESIZE = st.checkbox("Enable Sharpening", True)
+        SHARPEN_AMOUNT = st.slider("Sharpen Amount", 0.0, 2.0, 1.0, 0.1)
+        PDF_DPI = 180 if SPEED_PRESET == "fast" else 220
     
     st.markdown("---")
-    
-    col_add1, col_add2 = st.columns([2, 2])
-    with col_add1:
-        if st.button("➕ Tambah URL", use_container_width=True):
-            st.session_state.url_inputs.append("")
-            st.rerun()
-    
-    with col_add2:
-        if st.button("🔄 Reset Semua", use_container_width=True):
-            st.session_state.url_inputs = [""]
-            st.rerun()
-    
-    st.info(f"📊 Total: {len(st.session_state.url_inputs)} URL")
-    st.markdown("---")
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        load_btn = st.button("🔄 Load Data", use_container_width=True, type="primary")
-    with col2:
-        clear_btn = st.button("🗑️ Clear Cache", use_container_width=True)
-    
-    if clear_btn:
-        for key in ["df", "load_results", "dedup_info", "last_load"]:
-            if key in st.session_state:
-                del st.session_state[key]
-        st.success("✅ Cache cleared!")
-        st.rerun()
+    st.markdown("### 📊 Session Info")
+    st.info(f"**Session:** `{session_id}`\n\n**Threads:** {THREADS_PER_SESSION}\n\n**Max File:** {MAX_FILE_SIZE_MB}MB")
     
     st.markdown("---")
-    
-    if st.session_state.get("last_load"):
-        st.success(f"✅ Last Load: {st.session_state['last_load'].strftime('%H:%M:%S')}")
-    
-    st.markdown("---")
-    
-    with st.expander("📖 Cara Pakai"):
-        st.markdown("""
-        **1. Tambah URL:**
-        - Klik "➕ Tambah URL"
-        
-        **2. Copy URL dengan GID:**
-        - Buka Google Sheets
-        - Klik tab sheet yang diinginkan
-        - Copy URL (sudah ada #gid=xxx)
-        
-        **3. Permission:**
-        - Share → Anyone with link → Viewer
-        
-        **4. Load Data:**
-        - Klik "🔄 Load Data"
-        """)
+    st.markdown("### 🎯 Target Sizes")
+    st.success("**q, w, e** → ≤198 KB")
+    st.info("**Others** → ≤138 KB")
 
-# ======================================================
-# MAIN - LOAD DATA
-# ======================================================
-url_list = [url.strip() for url in st.session_state.url_inputs if url.strip()]
+# ==========================
+# CONSTANTS
+# ==========================
+MAX_QUALITY = 95
+MIN_QUALITY = 15
+BG_FOR_ALPHA = (255, 255, 255)
+ZIP_COMP_ALGO = zipfile.ZIP_STORED if SPEED_PRESET == "fast" else zipfile.ZIP_DEFLATED
 
-if not url_list:
-    st.info("👆 Masukkan minimal 1 URL di sidebar")
-    st.stop()
+TARGET_KB_HIGH = 198
+TARGET_KB_LOW = 138
 
-with st.expander(f"📋 URL yang tersimpan ({len(url_list)} sheet)"):
-    for i, url in enumerate(url_list, 1):
-        sheet_id, gid = extract_sheet_id_and_gid(url)
-        if sheet_id:
-            st.success(f"{i}. Sheet ID: `{sheet_id}` | GID: `{gid}`")
+IMG_EXT = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".heic", ".heif", ".icloud"}
+PDF_EXT = {".pdf"}
+ALLOW_ZIP = True
+
+# ==========================
+# CORE FUNCTIONS (UNCHANGED - QUALITY PRESERVED)
+# ==========================
+@lru_cache(maxsize=256)
+def get_target_size_for_path_cached(filename_lower: str) -> int:
+    return TARGET_KB_HIGH if filename_lower in ['q', 'w', 'e'] else TARGET_KB_LOW
+
+def get_target_size_for_path(relpath: Path) -> int:
+    return get_target_size_for_path_cached(relpath.stem.lower())
+
+def maybe_sharpen(img: Image.Image, do_it=True, amount=1.0) -> Image.Image:
+    if not do_it or amount <= 0:
+        return img
+    return img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=int(150*amount), threshold=2))
+
+def to_rgb_flat(img: Image.Image, bg=BG_FOR_ALPHA) -> Image.Image:
+    mode = img.mode
+    if mode == "RGB":
+        return img
+    if mode in ("RGBA", "LA") or (mode == "P" and "transparency" in img.info):
+        base = Image.new("RGB", img.size, bg)
+        base.paste(img, mask=img.convert("RGBA").split()[-1])
+        return base
+    return img.convert("RGB")
+
+def get_fresh_buffer() -> io.BytesIO:
+    return io.BytesIO()
+
+def save_jpg_bytes(img: Image.Image, quality: int) -> bytes:
+    buf = get_fresh_buffer()
+    if SPEED_PRESET == "fast":
+        img.save(buf, format="JPEG", quality=quality, optimize=False, progressive=False, subsampling=2)
+    else:
+        img.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True, subsampling=2)
+    return buf.getvalue()
+
+def try_quality_bs(img: Image.Image, target_kb: int, q_min=MIN_QUALITY, q_max=MAX_QUALITY):
+    lo, hi = q_min, q_max
+    best_bytes = None
+    best_q = None
+    
+    data = save_jpg_bytes(img, hi)
+    if len(data) <= target_kb * 1024:
+        return data, hi
+    
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        data = save_jpg_bytes(img, mid)
+        size = len(data)
+        
+        if size <= target_kb * 1024:
+            best_bytes, best_q = data, mid
+            if size >= target_kb * 1024 * 0.95:
+                return best_bytes, best_q
+            lo = mid + 1
         else:
-            st.error(f"{i}. ❌ URL tidak valid")
+            hi = mid - 1
+    
+    return best_bytes, best_q
 
-if load_btn:
-    with st.spinner("⏳ Memuat data..."):
-        df, load_results, _ = load_multiple_sheets(url_list)
+def resize_to_scale(img: Image.Image, scale: float, do_sharpen=True, amount=1.0) -> Image.Image:
+    w, h = img.size
+    nw, nh = max(int(w*scale), 1), max(int(h*scale), 1)
+    
+    if abs(scale - 1.0) < 0.01:
+        return img
+    
+    out = img.resize((nw, nh), Image.LANCZOS)
+    return maybe_sharpen(out, do_sharpen, amount)
+
+def ensure_min_side(img: Image.Image, min_side_px: int, do_sharpen=True, amount=1.0) -> Image.Image:
+    w, h = img.size
+    min_side = min(w, h)
+    
+    if min_side >= min_side_px:
+        return img
+    
+    scale = min_side_px / max(min_side, 1)
+    if scale > 1.0:
+        return img
+    
+    return resize_to_scale(img, scale, do_sharpen, amount)
+
+def load_image_from_bytes(name: str, raw: bytes) -> Image.Image:
+    if name.lower().endswith('.icloud'):
+        try:
+            im = Image.open(io.BytesIO(raw))
+            return ImageOps.exif_transpose(im)
+        except Exception:
+            raise ValueError(f"iCloud file {name} is a placeholder. Download actual file first.")
+    
+    im = Image.open(io.BytesIO(raw))
+    return ImageOps.exif_transpose(im)
+
+def gif_first_frame(im: Image.Image) -> Image.Image:
+    try:
+        im.seek(0)
+    except Exception:
+        pass
+    return im.convert("RGBA") if im.mode == "P" else im
+
+def compress_into_range(base_img: Image.Image, max_kb: int, min_side_px: int, scale_min: float, do_sharpen: bool, sharpen_amount: float):
+    base = to_rgb_flat(base_img)
+    
+    data, q = try_quality_bs(base, max_kb)
+    if data is not None and len(data) <= max_kb * 1024:
+        return (data, 1.0, q, len(data))
+    
+    lo, hi = scale_min, 1.0
+    best_pack = None
+    max_steps = 8 if SPEED_PRESET == "fast" else 12
+    
+    for step in range(max_steps):
+        mid = (lo + hi) / 2
+        candidate = resize_to_scale(base, mid, do_sharpen, sharpen_amount)
+        candidate = ensure_min_side(candidate, min_side_px, do_sharpen, sharpen_amount)
         
-        st.markdown('<div class="section-header"><h3>📊 Hasil Loading</h3></div>', unsafe_allow_html=True)
-        result_df = pd.DataFrame(load_results)
-        st.dataframe(result_df, use_container_width=True, hide_index=True)
+        d, q2 = try_quality_bs(candidate, max_kb)
         
-        if df is None:
-            st.error("❌ Semua sheet gagal dimuat!")
-            st.stop()
+        if d is not None and len(d) <= max_kb * 1024:
+            best_pack = (d, mid, q2, len(d))
+            if len(d) >= max_kb * 1024 * 0.90:
+                break
+            lo = mid + (hi - mid) * 0.35
+        else:
+            hi = mid - (mid - lo) * 0.35
         
-        st.session_state["df_raw"] = df.copy()
-        st.session_state["load_results"] = load_results
-        st.session_state["last_load"] = datetime.now()
-        st.success(f"✅ Data berhasil dimuat: {len(df):,} baris")
-
-df = st.session_state.get("df_raw")
-if df is None:
-    st.warning("⚠️ Klik tombol '🔄 Load Data' di sidebar")
-    st.stop()
-
-# ======================================================
-# COLUMN MAPPING & VALIDATION
-# ======================================================
-st.markdown('<div class="section-header"><h3>🔧 Deteksi & Mapping Kolom</h3></div>', unsafe_allow_html=True)
-
-trans_id_col = find_column(df, ["trans. id", "trans id", "transid", "trans_id", "id transaksi", "id"])
-nama_col = find_column(df, ["nama", "name", "sekolah", "nama sekolah"])
-jenjang_col = find_column(df, ["jenjang", "level", "tingkat", "jenjang pendidikan"])
-kabupaten_col = find_column(df, ["kabupaten", "kab", "regency", "kab/kota", "kabupaten/kota"])
-propinsi_col = find_column(df, ["propinsi", "provinsi", "province", "prov"])
-npsn_col = find_column(df, ["npsn"])
-status_col = find_column(df, ["status_text", "status text", "status", "status pengerjaan", "keterangan"])
-
-with st.expander("🔍 Hasil Deteksi Kolom (Klik untuk lihat detail)"):
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("#### **Kolom yang ditemukan:**")
-        st.markdown(f"**Trans ID:** `{trans_id_col if trans_id_col else '❌ TIDAK DITEMUKAN'}`")
-        st.markdown(f"**Nama:** `{nama_col if nama_col else '❌ TIDAK DITEMUKAN'}`")
-        st.markdown(f"**Jenjang:** `{jenjang_col if jenjang_col else '❌ TIDAK DITEMUKAN'}`")
-        st.markdown(f"**Kabupaten:** `{kabupaten_col if kabupaten_col else '❌ TIDAK DITEMUKAN'}`")
-        st.markdown(f"**Propinsi:** `{propinsi_col if propinsi_col else '❌ TIDAK DITEMUKAN'}`")
-        st.markdown(f"**NPSN:** `{npsn_col if npsn_col else '❌ TIDAK DITEMUKAN'}`")
-        st.markdown(f"**Status:** `{status_col if status_col else '❌ TIDAK DITEMUKAN'}`")
+        if hi - lo < 5e-3:
+            break
     
-    with col2:
-        st.markdown("#### **Semua kolom di spreadsheet:**")
-        st.dataframe(pd.DataFrame({"Nama Kolom": df.columns.tolist()}), use_container_width=True, height=300)
-
-column_mapping = {}
-if trans_id_col: column_mapping[trans_id_col] = "Trans. ID"
-if nama_col: column_mapping[nama_col] = "Nama"
-if jenjang_col: column_mapping[jenjang_col] = "Jenjang"
-if kabupaten_col: column_mapping[kabupaten_col] = "Kabupaten"
-if propinsi_col: column_mapping[propinsi_col] = "Propinsi"
-if npsn_col: column_mapping[npsn_col] = "NPSN"
-if status_col: column_mapping[status_col] = "Status_Text"
-
-if column_mapping:
-    df = df.rename(columns=column_mapping)
-    st.success(f"✅ {len(column_mapping)} kolom berhasil di-rename")
-else:
-    st.error("❌ Tidak ada kolom yang berhasil di-detect!")
-    st.stop()
-
-required_columns = ["Trans. ID", "Nama", "Jenjang", "Kabupaten", "Propinsi", "NPSN", "Status_Text"]
-missing = [c for c in required_columns if c not in df.columns]
-
-if missing:
-    st.error(f"❌ Kolom wajib tidak ditemukan: **{', '.join(missing)}**")
-    st.warning("⚠️ Periksa nama kolom di spreadsheet atau tambahkan kolom yang hilang")
+    if best_pack is None:
+        smallest = resize_to_scale(base, scale_min, do_sharpen, sharpen_amount)
+        smallest = ensure_min_side(smallest, min_side_px, do_sharpen, sharpen_amount)
+        d = save_jpg_bytes(smallest, MIN_QUALITY)
+        result = (d, scale_min, MIN_QUALITY, len(d))
+    else:
+        result = best_pack
     
-    with st.expander("💡 Solusi"):
-        st.markdown("""
-        **Kolom yang dibutuhkan:**
-        1. Trans. ID (ID Transaksi)
-        2. Nama (Nama Sekolah)
-        3. Jenjang
-        4. Kabupaten
-        5. Propinsi
-        6. NPSN
-        7. Status_Text (Kolom status pengerjaan)
-        
-        **Jika kolom Status_Text tidak ada:**
-        - Buat kolom baru bernama "Status_Text" atau "Status"
-        - Atau jalankan Apps Script untuk auto-generate
-        """)
-    st.stop()
-
-df, dedup_info = deduplicate_data(df)
-
-if dedup_info:
-    st.markdown("#### 📊 Deduplication Summary")
-    col_d1, col_d2, col_d3 = st.columns(3)
-    col_d1.metric("📥 Data Awal", f"{dedup_info['before']:,}")
-    col_d2.metric("🗑️ Duplikat Dihapus", f"{dedup_info['removed']:,}")
-    col_d3.metric("✅ Data Final", f"{dedup_info['after']:,}")
-
-st.session_state["df"] = df
-st.session_state["dedup_info"] = dedup_info
-
-# ======================================================
-# METRICS
-# ======================================================
-st.markdown('<div class="section-header"><h3>📈 Ringkasan Status</h3></div>', unsafe_allow_html=True)
-
-total_belum = (df.Status_Category == "Belum Dikerjakan").sum()
-total_proses = (df.Status_Category == "Sedang Diproses").sum()
-total_revisi = (df.Status_Category == "Revisi").sum()
-total_bapp = (df.Status_Category == "Kurang BAPP").sum()
-total_selesai = (df.Status_Category == "Selesai").sum()
-total_bermasalah = (df.Status_Category == "Data Bermasalah").sum()
-
-col1, col2, col3 = st.columns(3)
-with col1:
-    st.metric(
-        "⏳ BELUM DICEK",
-        total_belum,
-        f"{(total_belum/len(df)*100):.1f}%",
-        help="NOT CHECKED / BELUM DIKERJAKAN"
-    )
-    st.caption("🇬🇧 NOT CHECKED")
+    data, scale_used, q_used, size_b = result
     
-    st.metric(
-        "⚙️ PROSES",
-        total_proses,
-        f"{(total_proses/len(df)*100):.1f}%",
-        help="ALREADY FOLLOWED UP TO THE COORDINATOR"
-    )
-    st.caption("🇬🇧 ALREADY FOLLOWED UP")
-
-with col2:
-    st.metric(
-        "🔄 SUDAH DICEK",
-        total_revisi,
-        f"{(total_revisi/len(df)*100):.1f}%",
-        help="ON CHECK"
-    )
-    st.caption("🇬🇧 ON CHECK ")
+    if size_b > max_kb * 1024:
+        for q_try in range(q_used - 10, MIN_QUALITY - 1, -10):
+            if q_try < MIN_QUALITY:
+                q_try = MIN_QUALITY
+            img_final = resize_to_scale(base, scale_used, do_sharpen, sharpen_amount)
+            img_final = ensure_min_side(img_final, min_side_px, do_sharpen, sharpen_amount)
+            d = save_jpg_bytes(img_final, q_try)
+            if len(d) <= max_kb * 1024:
+                return d, scale_used, q_try, len(d)
+            if q_try == MIN_QUALITY:
+                break
     
-    st.metric(
-        "📄 KURANG BAPP",
-        total_bapp,
-        f"{(total_bapp/len(df)*100):.1f}%",
-        help="BAPP DATA LACK"
-    )
-    st.caption("🇬🇧 BAPP DATA LACK")
-
-with col3:
-    st.metric(
-        "✅ SELESAI",
-        total_selesai,
-        f"{(total_selesai/len(df)*100):.1f}%",
-        help="DONE / COMPLETED"
-    )
-    st.caption("🇬🇧 DONE / COMPLETED")
+    if size_b > max_kb * 1024:
+        try:
+            img_recompress = Image.open(io.BytesIO(data))
+            for scale_try in [0.9, 0.8, 0.7, 0.6, 0.5]:
+                candidate = resize_to_scale(img_recompress, scale_try, do_sharpen, sharpen_amount)
+                d, q2 = try_quality_bs(candidate, max_kb)
+                if d is not None and len(d) <= max_kb * 1024:
+                    return d, scale_used * scale_try, q2, len(d)
+            
+            smallest = resize_to_scale(img_recompress, 0.5, do_sharpen, sharpen_amount)
+            d = save_jpg_bytes(smallest, MIN_QUALITY)
+            return d, scale_used * 0.5, MIN_QUALITY, len(d)
+        except Exception:
+            pass
     
-    st.metric(
-        "⚠️ BERMASALAH",
-        total_bermasalah,
-        f"{(total_bermasalah/len(df)*100):.1f}%",
-        help="CONSTRAINED DATA"
-    )
-    st.caption("🇬🇧 CONSTRAINED DATA")
+    return data, scale_used, q_used, size_b
 
-st.markdown("---")
+def pdf_bytes_to_images(pdf_bytes: bytes, dpi: int) -> List[Image.Image]:
+    images = []
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page in doc:
+            rect = page.rect
+            long_inch = max(rect.width, rect.height) / 72.0
+            target_long_px = 2000
+            dpi_eff = int(min(max(dpi, 72), max(72, target_long_px / max(long_inch, 1e-6))))
+            zoom = dpi_eff / 72.0
+            mat = fitz.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            images.append(ImageOps.exif_transpose(img))
+    return images
 
-if len(df) > 0:
-    progress_pct = (total_selesai / len(df)) * 100
+def extract_zip_to_memory(zf_bytes: bytes) -> List[Tuple[Path, bytes]]:
+    out = []
+    with zipfile.ZipFile(io.BytesIO(zf_bytes), 'r') as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            with zf.open(info, 'r') as f:
+                data = f.read()
+            out.append((Path(info.filename), data))
+    return out
+
+def guess_base_name_from_zip(zipname: str) -> str:
+    base = Path(zipname).stem
+    return base or "output"
+
+# ✅ THREAD-SAFE PROCESSING
+def process_one_file_entry(task_data: Tuple[str, Path, bytes]):
+    input_root_label, relpath, raw_bytes = task_data
     
-    st.markdown("#### 🎯 Progress Keseluruhan / Overall Progress")
-    st.progress(total_selesai / len(df))
+    processed: List[Tuple[str, int, float, int, bool, int]] = []
+    outputs: Dict[str, bytes] = {}
+    skipped: List[Tuple[str, str]] = []
     
+    ext = relpath.suffix.lower()
+    raw_bytes_isolated = bytes(raw_bytes)
+    
+    relpath = Path(relpath.parent, relpath.stem + ext)
+    target_kb = get_target_size_for_path(relpath)
+    
+    try:
+        if ext in PDF_EXT:
+            pages = pdf_bytes_to_images(raw_bytes_isolated, dpi=PDF_DPI)
+            for idx, pil_img in enumerate(pages, start=1):
+                try:
+                    img_isolated = pil_img.copy()
+                    
+                    data, scale, q, size_b = compress_into_range(
+                        img_isolated, target_kb, MIN_SIDE_PX, SCALE_MIN, SHARPEN_ON_RESIZE, SHARPEN_AMOUNT
+                    )
+                    
+                    out_rel = relpath.with_suffix("").as_posix() + f"_p{idx}.jpg"
+                    
+                    if data and len(data) > 0:
+                        outputs[out_rel] = bytes(data)
+                        processed.append((out_rel, size_b, scale, q, size_b <= target_kb*1024, target_kb))
+                    
+                    del img_isolated, data, pil_img
+                    
+                except Exception as e:
+                    skipped.append((f"{relpath} (page {idx})", str(e)))
+            
+            del pages
+            
+        elif ext in IMG_EXT:
+            if ext == ".icloud":
+                try:
+                    im = load_image_from_bytes(relpath.name, raw_bytes_isolated)
+                except ValueError as e:
+                    skipped.append((str(relpath), str(e)))
+                    return input_root_label, processed, skipped, outputs
+            elif ext in {".heic", ".heif"} and not HEIF_OK:
+                skipped.append((str(relpath), "Butuh pillow-heif"))
+                return input_root_label, processed, skipped, outputs
+            else:
+                im = load_image_from_bytes(relpath.name, raw_bytes_isolated)
+            
+            if ext == ".gif":
+                im = gif_first_frame(im)
+            
+            img_isolated = im.copy()
+            del im
+            
+            data, scale, q, size_b = compress_into_range(
+                img_isolated, target_kb, MIN_SIDE_PX, SCALE_MIN, SHARPEN_ON_RESIZE, SHARPEN_AMOUNT
+            )
+            
+            if ext == ".icloud":
+                out_rel = relpath.with_suffix("").with_suffix(".jpg").as_posix()
+            else:
+                out_rel = relpath.with_suffix(".jpg").as_posix()
+            
+            if data and len(data) > 0:
+                outputs[out_rel] = bytes(data)
+                processed.append((out_rel, size_b, scale, q, size_b <= target_kb*1024, target_kb))
+            
+            del img_isolated, data
+            
+    except Exception as e:
+        skipped.append((str(relpath), str(e)))
+    finally:
+        del raw_bytes_isolated
+    
+    return input_root_label, processed, skipped, outputs
+
+# ==========================
+# MAIN UPLOAD & AUTO-PROCESS
+# ==========================
+allowed_exts = sorted({e.lstrip('.') for e in IMG_EXT.union(PDF_EXT)} | ({"zip"} if ALLOW_ZIP else set()))
+
+if 'uploader_key' not in st.session_state:
+    st.session_state.uploader_key = 0
+if 'processing_done' not in st.session_state:
+    st.session_state.processing_done = False
+if 'master_zip_data' not in st.session_state:
+    st.session_state.master_zip_data = None
+
+# Upload Zone
+st.markdown('<div class="upload-zone">', unsafe_allow_html=True)
+uploaded_files = st.file_uploader(
+    "📁 Drag & Drop atau Klik untuk Upload",
+    type=allowed_exts,
+    accept_multiple_files=True,
+    key=f"uploader_{st.session_state.uploader_key}",
+    help=f"Supported: ZIP, Images, PDF (Max {MAX_FILE_SIZE_MB}MB per file)"
+)
+st.markdown('</div>', unsafe_allow_html=True)
+
+# Clear button
+if uploaded_files and st.button("🗑️ Clear All Files", type="secondary"):
+    st.session_state.uploader_key += 1
+    st.session_state.processing_done = False
+    st.session_state.master_zip_data = None
+    gc.collect()
+    st.rerun()
+
+# ✅ AUTO-PROCESS when files uploaded
+if uploaded_files and not st.session_state.processing_done:
+    
+    # Validate file sizes
+    oversized = []
+    total_size_mb = 0
+    for f in uploaded_files:
+        f.seek(0, 2)
+        size_mb = f.tell() / (1024 * 1024)
+        f.seek(0)
+        total_size_mb += size_mb
+        if size_mb > MAX_FILE_SIZE_MB:
+            oversized.append((f.name, size_mb))
+    
+    if oversized:
+        st.error("❌ Files too large:")
+        for name, size in oversized:
+            st.write(f"- `{name}`: {size:.1f}MB")
+        st.stop()
+    
+    # Show stats
     st.markdown(f"""
-    <div class='stats-badge'>
-        📊 Progress: {progress_pct:.1f}% ({total_selesai:,}/{len(df):,}) - 
-        {total_selesai:,} Selesai dari {len(df):,} Total Data
+    <div class="stats-card">
+        <h3>📊 Upload Summary</h3>
+        <p><strong>{len(uploaded_files)}</strong> files • <strong>{total_size_mb:.1f}MB</strong> total</p>
     </div>
     """, unsafe_allow_html=True)
+    
+    # Prepare jobs
+    jobs = []
+    used_labels = set()
+    
+    def unique_name(base: str, used: set) -> str:
+        name = base
+        idx = 2
+        while name in used:
+            name = f"{base}_{idx}"
+            idx += 1
+        used.add(name)
+        return name
+    
+    zip_inputs, loose_inputs = [], []
+    for f in uploaded_files:
+        name, raw = f.name, f.read()
+        if name.lower().endswith(".zip"):
+            zip_inputs.append((name, raw))
+        else:
+            loose_inputs.append((name, raw))
+    
+    allowed = IMG_EXT.union(PDF_EXT)
+    
+    for zname, zbytes in zip_inputs:
+        try:
+            pairs = extract_zip_to_memory(zbytes)
+            base_label = unique_name(guess_base_name_from_zip(zname), used_labels)
+            items = [(relp, data) for (relp, data) in pairs if relp.suffix.lower() in allowed]
+            if items:
+                jobs.append({"label": base_label, "items": items})
+        except Exception as e:
+            st.error(f"Failed to open ZIP {zname}: {e}")
+    
+    if loose_inputs:
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        base_label = unique_name(f"compressed_{ts}", used_labels)
+        items = [(Path(name), data) for (name, data) in loose_inputs if Path(name).suffix.lower() in allowed]
+        if items:
+            jobs.append({"label": base_label, "items": items})
+    
+    if not jobs:
+        st.error("❌ No valid files found")
+        st.stop()
+    
+    total_files = sum(len(j['items']) for j in jobs)
+    
+    # Processing UI
+    st.markdown("### ⚡ Processing...")
+    progress_bar = st.progress(0.0)
+    status_text = st.empty()
+    stats_placeholder = st.empty()
+    
+    summary: Dict[str, List[Tuple[str, int, float, int, bool, int]]] = defaultdict(list)
+    skipped_all: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    
+    master_buf = io.BytesIO()
+    zip_write_lock = threading.Lock()
+    written_paths = set()
+    
+    with zipfile.ZipFile(master_buf, "w", compression=ZIP_COMP_ALGO) as master:
+        top_folders: Dict[str, str] = {}
+        for job in jobs:
+            top = f"{job['label']}_compressed"
+            top_folders[job['label']] = top
+            master.writestr(f"{top}/", "")
+        
+        def add_to_master_zip_threadsafe(top_folder: str, rel_path: str, data: bytes):
+            with zip_write_lock:
+                try:
+                    if not data or len(data) == 0:
+                        return False
+                    
+                    try:
+                        test_img = Image.open(io.BytesIO(data))
+                        test_img.verify()
+                        del test_img
+                    except Exception:
+                        return False
+                    
+                    full_path = f"{top_folder}/{rel_path}"
+                    if full_path in written_paths:
+                        base, ext = os.path.splitext(rel_path)
+                        counter = 2
+                        while f"{top_folder}/{base}_{counter}{ext}" in written_paths:
+                            counter += 1
+                        full_path = f"{top_folder}/{base}_{counter}{ext}"
+                    
+                    master.writestr(full_path, data)
+                    written_paths.add(full_path)
+                    return True
+                    
+                except Exception:
+                    return False
+        
+        all_tasks = [
+            (job["label"], relp, bytes(data))
+            for job in jobs 
+            for (relp, data) in job["items"]
+        ]
+        
+        total = len(all_tasks)
+        start_time = time.time()
+        
+        with ThreadPoolExecutor(max_workers=THREADS_PER_SESSION) as ex:
+            done = 0
+            
+            futures = {ex.submit(process_one_file_entry, task): task for task in all_tasks}
+            
+            for fut in as_completed(futures):
+                try:
+                    label, prc, skp, outs = fut.result(timeout=300)
+                    summary[label].extend(prc)
+                    skipped_all[label].extend(skp)
+                    
+                    if outs:
+                        top = top_folders[label]
+                        for rel_path, data in outs.items():
+                            success = add_to_master_zip_threadsafe(top, rel_path, data)
+                            if not success:
+                                skipped_all[label].append((rel_path, "Failed ZIP write"))
+                    
+                    done += 1
+                    
+                    elapsed = time.time() - start_time
+                    rate = done / elapsed if elapsed > 0 else 0
+                    eta = (total - done) / rate if rate > 0 else 0
+                    
+                    progress_bar.progress(min(done / total, 1.0))
+                    status_text.text(f"⚡ {done}/{total} files • {rate:.1f} files/s • ETA: {eta:.0f}s")
+                    
+                except Exception as e:
+                    done += 1
+            
+            if done % (BATCH_SIZE * 2) == 0:
+                gc.collect()
+        
+        elapsed_total = time.time() - start_time
+    
+    master_buf.seek(0)
+    
+    # Store result
+    st.session_state.master_zip_data = master_buf.getvalue()
+    st.session_state.processing_done = True
+    
+    # Success message
+    grand_ok = sum(sum(1 for _, _, _, _, ok, _ in summary[job["label"]] if ok) for job in jobs)
+    grand_cnt = sum(len(summary[job["label"]]) for job in jobs)
+    
+    st.markdown(f"""
+    <div class="success-box">
+        <h2>✅ Compression Complete!</h2>
+        <p><strong>{grand_ok}/{grand_cnt}</strong> files successfully compressed in <strong>{elapsed_total:.1f}s</strong></p>
+        <p>Average speed: <strong>{total/elapsed_total:.1f} files/second</strong></p>
+    </div>
+    """, unsafe_allow_html=True)
+    
+    # Show details
+    with st.expander("📊 View Details", expanded=False):
+        for job in jobs:
+            base = job["label"]
+            items = summary[base]
+            skipped = skipped_all[base]
+            
+            st.markdown(f"#### 📦 {base}")
+            st.write(f"Processed: {len(items)} • Skipped: {len(skipped)}")
+            
+            if skipped:
+                with st.expander("❌ Skipped Files"):
+                    for n, reason in skipped[:20]:
+                        st.write(f"- {n}: {reason}")
 
-# ======================================================
-# FILTER
-# ======================================================
-st.markdown('<div class="section-header"><h3>🔎 Filter Data</h3></div>', unsafe_allow_html=True)
+# ✅ AUTO-DOWNLOAD when processing done
+if st.session_state.processing_done and st.session_state.master_zip_data:
+    
+    st.markdown("### 📥 Download Ready")
+    
+    col1, col2 = st.columns([1, 1])
+    
+    with col1:
+        st.download_button(
+            label="⬇️ Download Compressed ZIP",
+            data=st.session_state.master_zip_data,
+            file_name=f"compressed_{time.strftime('%Y%m%d_%H%M%S')}.zip",
+            mime="application/zip",
+            type="primary",
+            use_container_width=True
+        )
+    
+    with col2:
+        if st.button("🔄 Process New Files", type="secondary", use_container_width=True):
+            st.session_state.uploader_key += 1
+            st.session_state.processing_done = False
+            st.session_state.master_zip_data = None
+            gc.collect()
+            st.rerun()
 
-col_f1, col_f2, col_f3 = st.columns(3)
-
-with col_f1:
-    status_filter = st.selectbox(
-        "📊 Status",
-        ["Semua Status", "Belum Dikerjakan", "Sedang Diproses", "Revisi", "Kurang BAPP", "Selesai", "Data Bermasalah"]
-    )
-
-with col_f2:
-    if "__source" in df.columns:
-        source_list = ["Semua Source"] + sorted(df["__source"].unique().tolist())
-        source_filter = st.selectbox("📑 Source", source_list)
-    else:
-        source_filter = "Semua Source"
-
-with col_f3:
-    search_text = st.text_input("🔍 Cari Nama/NPSN/Kabupaten", "")
-
-filtered_df = df.copy()
-
-if status_filter != "Semua Status":
-    filtered_df = filtered_df[filtered_df["Status_Category"] == status_filter]
-
-if source_filter != "Semua Source":
-    filtered_df = filtered_df[filtered_df["__source"] == source_filter]
-
-if search_text:
-    mask = pd.Series([False] * len(filtered_df))
-    for col in ["Nama", "NPSN", "Kabupaten"]:
-        if col in filtered_df.columns:
-            mask = mask | filtered_df[col].astype(str).str.contains(search_text, case=False, na=False)
-    filtered_df = filtered_df[mask]
-
-st.markdown(f"""
-<div class='stats-badge' style='background: linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%);'>
-    📊 Menampilkan {len(filtered_df):,} dari {len(df):,} baris
-</div>
-""", unsafe_allow_html=True)
-
-# ======================================================
-# TABLE
-# ======================================================
-st.markdown('<div class="section-header"><h3>📋 Data Detail</h3></div>', unsafe_allow_html=True)
-
-display_columns = ["__source", "Trans. ID", "Nama", "Jenjang", "Kabupaten", "Propinsi", "NPSN", "Status_Text"]
-
-def style_status_cell(val):
-    cat = normalize_status(val)
-    color = get_status_color(cat)
-    return f"background-color:{color};color:white;font-weight:600;padding:8px;border-radius:5px;text-align:center;"
-
-if not filtered_df.empty:
-    st.dataframe(
-        filtered_df[display_columns].style.applymap(
-            style_status_cell,
-            subset=["Status_Text"]
-        ),
-        use_container_width=True,
-        height=500
-    )
-else:
-    st.warning("⚠️ Tidak ada data yang sesuai dengan filter")
-
-# ======================================================
-# DOWNLOAD
-# ======================================================
-st.markdown('<div class="section-header"><h3>📥 Download Data</h3></div>', unsafe_allow_html=True)
-
-timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-
-col_dl1, col_dl2, col_dl3 = st.columns([2, 2, 2])
-
-with col_dl1:
-    st.download_button(
-        "📥 Download Data Terfilter",
-        filtered_df.to_csv(index=False).encode('utf-8'),
-        f"filtered_{timestamp}.csv",
-        "text/csv",
-        use_container_width=True
-    )
-
-with col_dl2:
-    st.download_button(
-        "📥 Download Semua Data",
-        df.to_csv(index=False).encode('utf-8'),
-        f"all_{timestamp}.csv",
-        "text/csv",
-        use_container_width=True
-    )
-
-with col_dl3:
-    if not filtered_df.empty:
-        excel_buffer = pd.ExcelWriter(f"data_{timestamp}.xlsx", engine='xlsxwriter')
-        filtered_df.to_excel(excel_buffer, index=False, sheet_name='Data')
-        excel_buffer.close()
-
-# ======================================================
-# FOOTER
-# ======================================================
+# Footer with Credits
+st.markdown("---")
 st.markdown("""
-<div class='dashboard-footer'>
-    <h4>🚀 Dashboard Monitoring v5.4</h4>
-    <p>Fixed Column Detection • Smart Deduplication • Multi-Sheet Support</p>
-    <p style='font-size: 0.9rem; margin-top: 1rem;'>Developed with ❤️ using Streamlit</p>
+<div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 2rem; border-radius: 10px; margin-top: 2rem; box-shadow: 0 4px 6px rgba(0,0,0,0.1);">
+    <div style="text-align: center; color: white;">
+        <h3 style="margin: 0 0 1rem 0; font-weight: 600;">⚡  Powered by Smart Compression Engin</h3>
+        <p style="margin: 0.5rem 0; opacity: 0.9;">Session: <code style="background: rgba(255,255,255,0.2); padding: 0.2rem 0.5rem; border-radius: 4px;">{}</code></p>
+        <div style="margin: 1.5rem 0; padding: 1rem; background: rgba(255,255,255,0.1); border-radius: 8px; backdrop-filter: blur(10px);">
+            <p style="margin: 0 0 0.5rem 0; font-size: 0.9rem; font-weight: 600;">© 2025 All Rights Reserved</p>
+            <p style="margin: 0.3rem 0; font-size: 0.85rem; opacity: 0.95;">
+                <strong>Original Design:</strong><br>
+                Matthew Artur Panahatan Sitorus • Muhammad Ardiansyah Pangestu • Kevin Deniswara Harvian
+            </p>
+            <p style="margin: 0.8rem 0 0 0; font-size: 0.85rem; opacity: 0.95;">
+                <strong>Developed by:</strong> Aditya Fathan Santoso
+            </p>
+        </div>
+    </div>
 </div>
-""", unsafe_allow_html=True)
-
-sekarang hanya mengambil 2 status saja, tapi saya mau buat monitoring terpisah link nya tapi statusnya tetap sama hanya 2
-tolong sesuaikan
+""".format(session_id), unsafe_allow_html=True)
